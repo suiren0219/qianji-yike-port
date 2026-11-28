@@ -77,3 +77,17 @@ adb install -r artifacts/qianji-yike-port-v1.0.2-debug.apk
   分发与修改需遵守其条款（GPL/AGPL 系）。
 - 本包不包含钱迹（`com.mutangtech.qianji`）的任何二进制或反编译产物。
 - 仅供个人学习与研究使用，请勿用于商业分发。
+
+
+## 仓库结构（2026-11-28 起为唯一开发仓）
+
+本仓库已合并 `yike-app-common` 与 `yike-app-adapter` 两个 fork 的完整开发历史，作为钱迹移植线的唯一开发与交付仓库。
+
+| 目录 | 内容 | 来源 |
+| --- | --- | --- |
+| `common/` | yike 主工程（含 `module-qianji` 移植模块） | suiren0219/yike-app-common（上游 xiaojinzi123/yike-app-common） |
+| `opensource/` | opensource app 变体 + module-network | suiren0219/yike-app-adapter（上游 xiaojinzi123/yike-app-adapter） |
+| `testdata/` | 自造的钱迹测试库（无真实用户数据） | v1.0.2 交付快照 |
+
+- `common/settings.gradle.kts` 通过相对路径引用 `../opensource/app`，两目录保持同级即可构建。
+- 原 fork 仓库保留用于跟踪上游，不再接收开发提交。
