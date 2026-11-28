@@ -42,12 +42,6 @@ fun CommonExtension.basicConfig(project: Project) {
         targetCompatibility(JavaVersion.VERSION_17)
     }
     project.tasks.withType(KotlinCompile::class.java) {
-
-    }
-    project.tasks.withType(KotlinCompile::class.java) {
-        /*kotlinOptions {
-            jvmTarget = JavaVersion.VERSION_17.toString()
-        }*/
         compilerOptions {
             jvmTarget.set(
                 JvmTarget.JVM_17
@@ -60,11 +54,9 @@ fun CommonExtension.basicConfig(project: Project) {
 }
 
 /**
- * 不管版本号是几位的. 这个都是补充到 四位
- * 比如：1.0
- * 实际上会补充为：1.0.0.0
- * 1.2.3.4 -> 1020304
- * 1.17.3.11 -> 1170311
+ * 将点分隔的整数版本号转换为版本代码。
+ * 不足四段时在末尾补零，再依次按 acc * 100 + item 合并。
+ * 例如：1.0 -> 1000000
  */
 fun String.toVersionCode(): Int {
     val numberList = this

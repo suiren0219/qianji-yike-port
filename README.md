@@ -1,93 +1,55 @@
-# 钱迹 → yike 功能移植（交付包）
+# 钱迹 → yike 单仓整合
 
-把「钱迹」的记账能力移植到 `xiaojinzi123/yike-app` 脚手架上的工程快照。
-不包含钱迹原 APK / dex / smali，只包含移植代码、测试数据与构建产物。
+本仓库整合钱迹移植所需的 yike common 工程与 opensource app 适配层。当前整合基线为 **1.4.1**：应用 ID `suiren.qianji`，Release 版本码为 `1040100`；Debug 包使用 `.debug` 后缀。仓库同时包含钱迹移植模块、离线测试数据及图标定制。
 
-- 版本：`v1.0.2`（versionCode `1000200`）
-- 应用包名：`com.xiaojinzi.tally.opensource.debug`（debug 变体）
-- 产物：`artifacts/qianji-yike-port-v1.0.2-debug.apk`（约 103 MB，x86_64/arm 通用）
+## 功能范围
 
-## 已实现功能
+- 仅支持从未加密的钱迹原始 SQLite 数据库导入账单、账户、分类、标签和预算；数据库中的退款保留原账单关联。不支持加密数据库或压缩备份。
+- CSV / XLS 按时间、类型、金额、分类、备注等列导入可解析账单；在目标账本中按名称和收支类型匹配未删除的分类，未命中时使用同类型首个分类，无可用分类则跳过。不创建分类，不导入账户、标签或预算；不支持 XLSX，需先转换为 CSV 或 XLS。
+- 离线账本、预算、统计、日历、账单照片及无障碍支付识别确认；授权助手支持 Root / Shizuku。
+- 月度、日度及预算桌面小部件，工具页可添加预算小部件。
+- Nexio 界面、本地壁纸和四套启动图标切换。
 
-| 功能 | 说明 |
+本应用不提供登录、云同步、在线 AI 或在线更新。包名改变后不会自动读取旧包 `com.xiaojinzi.tally.opensource.debug` 的数据；新旧包可并存，各自保留数据与授权。
+
+## 仓库目录
+
+| 路径 | 内容 |
 |---|---|
-| 钱迹原库导入 | `qianjiapp` / `*.db` → yike Room：账单、账户、分类、标签、按月预算 |
-| 文件导入 | CSV / XLS / XLSX，表头按列名识别 |
-| 账单类型映射 | 支出/收入/转账/信用卡还款/退款（含 `refundsid` 原账单关联）/借款/债务利息/报销 |
-| 标签 | `user_tag` + `user_bill.EXTRA.tags` → `label` / `bill_label` |
-| 预算 | 总预算 + 分类预算（`yyyy-MM`），预算页可增改 |
-| 首页预算进度 | 月支出卡片显示预算/剩余/超支，分类超支提示 |
-| 自动记账 | 无障碍服务监听支付四件套 → 确认页 → 落库；工具页含调试入口 |
-| 桌面小部件 | 2×1 Glance 小部件：本月支出/预算/剩余，点击打开 App |
-| 入口 | 设置页「钱迹工具」+ 账单页顶部工具图标 |
+| `common/` | yike 主工程及 `module-qianji`、`module-widget` 等模块 |
+| `opensource/app/` | opensource 应用变体、包名/版本、签名和离线权限配置 |
+| `opensource/module-network/` | 上游工程保留的网络模块目录 |
+| `testdata/` | 自造的钱迹导入测试数据库，不含真实账目 |
+| `.github/` | 单仓 ARM64 Release 构建与产物校验工作流 |
 
-## 目录结构
+Git 仓库根目录是本 README 所在目录，包含 `common/` 和 `opensource/`；Gradle 根目录为 `common/`，构建命令在该目录执行。`common/settings.gradle.kts` 将 `:app:opensource` 指向同级的 `../opensource/app`，不需要分别检出两个 fork。
 
-```
-qianji-yike-port-20261114/
-├── common/          # yike 主工程（含 module-qianji 移植模块）
-├── opensource/      # opensource app 变体 + module-network
-├── artifacts/       # 可安装 APK
-├── testdata/        # 自造的钱迹测试库（无真实用户数据）
-└── README.md
-```
+## 本地构建与测试
 
-`common/settings.gradle.kts` 通过相对路径引用 `../opensource/app`，两个目录需保持同级。
-
-## 构建
-
-前置：JDK 21、Android SDK（compileSdk 36 / build-tools 36）、可访问 Google Maven 或阿里云镜像。
+需要 JDK 21、Android SDK Platform 37.0、Build Tools 36.0.0。设置 `ANDROID_HOME` / `ANDROID_SDK_ROOT`，或在 `common/local.properties` 中配置 `sdk.dir`（该文件已忽略，不要提交）。
 
 ```bash
 cd common
-# 新建 local.properties（不入库）
-# sdk.dir=D:/android-sdk
-./gradlew :app:opensource:assembleDevDebug
+mkdir -p app
+./gradlew --no-daemon --max-workers=1 --no-parallel \
+  :module-qianji:testDebugUnitTest \
+  :module-widget:testDebugUnitTest
+
+./gradlew --no-daemon --max-workers=1 --no-parallel \
+  :app:opensource:assembleDevDebug
+
+./gradlew --no-daemon --max-workers=1 --no-parallel \
+  :app:opensource:assemblePrdRelease
 ```
 
-产物：`opensource/app/build/outputs/apk/dev/debug/opensource-dev-debug.apk`
+Release CI 从仓库根目录检出源码，在 `common/` 使用仓库 wrapper 执行钱迹与 widget 单测及 ARM64 Release 构建，再从仓库根目录运行发行校验脚本，检查 APK 版本、包名、ABI、签名、网络/受限权限、已移除模块残留及单测结果。Gradle 版本、下载地址与发行包校验和统一由 `common/gradle/wrapper/gradle-wrapper.properties` 管理。经校验的 APK 与摘要作为 CI artifact 保存；APK 和本地产物不入库。
 
-## 安装
+## 来源与历史
 
-```bash
-adb install -r artifacts/qianji-yike-port-v1.0.2-debug.apk
-```
+来源历史保留为本地引用 `source/common/*`、`source/adapter/*`、`source/port/*`。整合基线为 common `dev`（`eccb11e`）和 adapter `dev`（`88892bd`）；1.4.1 构建分支分别为 `a9eb24d`、`cd44969`。
 
-首次启动若停在初始化页，请确认已同意隐私协议（本包为 debug 构建，
-`isAgreedPrivacyAgreementConfig` 在模拟器快照回滚后可能为 false）。
+历史 `source/*` 引用仅供本地溯源，禁止发布；不得使用 `git push --mirror`、`git push --all` 或任何包含这些来源引用的 refspec。来源历史可能仍可达敏感对象或过期配置，不能因当前文件已过滤就视为可发布。即使定向推送单个目标分支，也会传输远端尚缺少、从该分支可达的祖先提交及相关对象；发布前须核对目标分支的完整可达历史。
 
-## 脱敏处理
+## 安全与许可证
 
-本快照已做以下处理：
-
-1. **内网地址替换**：`opensource/app/build.gradle.kts` 中 dev 变体的原内网服务地址
-   已改为公网 `https://yike.icxj.cn`。
-2. **不包含**：`.git`、`build/`、`.gradle/`、`.idea/`、`.kotlin/`、
-   `local.properties`、构建日志、设备数据库导出。
-3. **签名文件**：`opensource/app/signForOpenSource` 来自上游开源工程，
-   密码为上游公开值（`opensource`），不是个人私钥。
-4. **测试数据**：`testdata/*.db` 为本次压测自造数据（账户名「现金/银行卡」等），
-   不含真实用户账目。
-5. **网络权限**：APK 保留上游的 INTERNET 权限（yike 自身含同步/更新功能），
-   钱迹导入与预算功能全程只写本机 Room。
-
-## 合规与许可证
-
-- `common/LICENSE`、`opensource/LICENSE` 为上游 `xiaojinzi123/yike-app` 的许可证，
-  分发与修改需遵守其条款（GPL/AGPL 系）。
-- 本包不包含钱迹（`com.mutangtech.qianji`）的任何二进制或反编译产物。
-- 仅供个人学习与研究使用，请勿用于商业分发。
-
-
-## 仓库结构（2026-11-28 起为唯一开发仓）
-
-本仓库已合并 `yike-app-common` 与 `yike-app-adapter` 两个 fork 的完整开发历史，作为钱迹移植线的唯一开发与交付仓库。
-
-| 目录 | 内容 | 来源 |
-| --- | --- | --- |
-| `common/` | yike 主工程（含 `module-qianji` 移植模块） | suiren0219/yike-app-common（上游 xiaojinzi123/yike-app-common） |
-| `opensource/` | opensource app 变体 + module-network | suiren0219/yike-app-adapter（上游 xiaojinzi123/yike-app-adapter） |
-| `testdata/` | 自造的钱迹测试库（无真实用户数据） | v1.0.2 交付快照 |
-
-- `common/settings.gradle.kts` 通过相对路径引用 `../opensource/app`，两目录保持同级即可构建。
-- 原 fork 仓库保留用于跟踪上游，不再接收开发提交。
+钱迹移植和导入功能在本地处理数据。opensource app 清单通过合并移除网络及若干非离线功能所需权限；CI 会对最终 APK 再做权限检查。`opensource/app/signForOpenSource` 是随上游工程提供并已跟踪的开源构建签名材料，不应被当作个人私钥或用于证明个人身份。分发和修改请遵守 `common/LICENSE` 与 `opensource/LICENSE` 的条款。仓库不应添加真实账目、设备导出、个人签名密钥或本地构建配置。

@@ -43,7 +43,7 @@ android {
     }
     defaultConfig {
         applicationId = "suiren.qianji"
-        versionName = "1.4.0"
+        versionName = "1.4.1"
         versionCode = versionName?.toVersionCode()
         val applicationIdFormat = applicationId!!.replace(oldChar = '.', newChar = '_')
         buildTypes {
