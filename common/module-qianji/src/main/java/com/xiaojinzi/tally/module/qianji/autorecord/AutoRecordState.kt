@@ -40,6 +40,8 @@ object AutoRecordState {
 
     data class Status(
         val connected: Boolean = false,
+        val received: Int = 0,
+        val lastSource: String = "尚未收到支付页面事件",
         val sampled: Int = 0,
         val matched: Int = 0,
         val duplicate: Int = 0,
@@ -58,6 +60,10 @@ object AutoRecordState {
             connected = value,
             lastResult = if (value) "服务已连接，等待支付结果页" else "服务已断开",
         ) }
+    }
+
+    fun received(source: String) {
+        mutableStatus.update { it.copy(received = it.received + 1, lastSource = source) }
     }
 
     fun delivery(value: Delivery) {

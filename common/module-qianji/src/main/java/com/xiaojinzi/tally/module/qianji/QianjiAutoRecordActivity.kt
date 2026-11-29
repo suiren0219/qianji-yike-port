@@ -55,6 +55,7 @@ class QianjiAutoRecordActivity : ComponentActivity() {
     private var revision by mutableIntStateOf(0)
     private lateinit var authorization: AccessibilityAuthorizationController
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        PaymentNotifications.updateRunning(this)
         revision++
     }
 
@@ -69,6 +70,7 @@ class QianjiAutoRecordActivity : ComponentActivity() {
         super.onResume()
         PendingPayments.load(this)
         authorization.refresh()
+        PaymentNotifications.updateRunning(this)
         revision++
     }
 
@@ -80,6 +82,7 @@ class QianjiAutoRecordActivity : ComponentActivity() {
         var enabled by remember { mutableStateOf(AutoRecordPreferences.enabled(this)) }
         var overlay by remember { mutableStateOf(AutoRecordPreferences.overlay(this)) }
         val notifications = remember(revision) { PaymentNotifications.availability(this) }
+        val runningNotification = remember(revision) { PaymentNotifications.runningAvailability(this) }
         val notificationsReady = notifications == PaymentNotifications.Availability.READY ||
             notifications == PaymentNotifications.Availability.CHANNEL_SILENT
         PortPage(
@@ -102,8 +105,18 @@ class QianjiAutoRecordActivity : ComponentActivity() {
                         emphasized = enabled && grant.systemServiceEnabled && grant.serviceConnected,
                     )
                     Text(
-                        "仅处理支持的支付页面。金额有歧义时不记账，不自动操作支付应用。",
+                        "打开支付结果或单笔账单详情后核对；账单列表不会批量记账。金额有歧义时不生成记录。",
                         style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "${status.received} 次页面事件 · ${status.sampled} 次采集 · ${status.matched} 次识别",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        "最近来源：${status.lastSource}\n${status.lastResult}",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -115,6 +128,10 @@ class QianjiAutoRecordActivity : ComponentActivity() {
                         Switch(checked = enabled, onCheckedChange = {
                             enabled = it
                             AutoRecordPreferences.setEnabled(this@QianjiAutoRecordActivity, it)
+                            PaymentNotifications.updateRunning(this@QianjiAutoRecordActivity)
+                            if (it && Build.VERSION.SDK_INT >= 33 &&
+                                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                            ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                         })
                     },
                 )
@@ -141,6 +158,24 @@ class QianjiAutoRecordActivity : ComponentActivity() {
                             if (grant.serviceConnected) "已连接" else "未连接",
                             emphasized = grant.serviceConnected,
                         )
+                    },
+                )
+                PortDivider()
+                PortActionRow(
+                    title = "运行状态通知",
+                    subtitle = when (runningNotification) {
+                        PaymentNotifications.Availability.READY -> if (enabled && grant.serviceConnected) "自动记账运行中 · 点击通知返回本页" else "开启识别并连接无障碍后显示"
+                        PaymentNotifications.Availability.PERMISSION_REQUIRED -> "需要通知权限，点击授权"
+                        PaymentNotifications.Availability.APP_DISABLED -> "应用通知已关闭，点击前往设置"
+                        PaymentNotifications.Availability.CHANNEL_DISABLED -> "运行状态频道已关闭，点击前往设置"
+                        else -> "通知暂不可用，点击检查设置"
+                    },
+                    onClick = {
+                        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                        }
                     },
                 )
                 PortDivider()
