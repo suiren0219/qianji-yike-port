@@ -33,6 +33,7 @@ class QianjiAutoRecordService : AccessibilityService() {
                     scheduled = false
                     pendingPackage = null
                 }
+                PaymentNotifications.updateRunning(this)
                 if ((!AutoRecordPreferences.enabled(this) || !AutoRecordPreferences.overlay(this)) && ::overlay.isInitialized) {
                     overlay.dismiss()
                 }
@@ -48,9 +49,16 @@ class QianjiAutoRecordService : AccessibilityService() {
     private var pendingPackage: String? = null
     private var pendingWindow = ""
     private var scheduled = false
-    private val sample = Runnable {
-        scheduled = false
-        inspectWindow()
+    private var retriesRemaining = 0
+    private val sample = object : Runnable {
+        override fun run() {
+            scheduled = false
+            if (!inspectWindow() && retriesRemaining > 0) {
+                retriesRemaining--
+                scheduled = true
+                handler.postDelayed(this, 600L)
+            }
+        }
     }
 
     override fun onServiceConnected() {
@@ -64,6 +72,7 @@ class QianjiAutoRecordService : AccessibilityService() {
         // 自检包只用于用户主动打开的实验页；识别器仍只接受支持的真实支付包名。
         serviceInfo = serviceInfo.apply { packageNames = (WATCHED_PACKAGES + packageName).toTypedArray() }
         AutoRecordState.connected(true)
+        PaymentNotifications.updateRunning(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -74,22 +83,34 @@ class QianjiAutoRecordService : AccessibilityService() {
         val source = event.packageName?.toString() ?: return
         val lab = source == packageName && RecognitionLabSession.current() != null
         if (!lab && (source !in WATCHED_PACKAGES || !AutoRecordPreferences.enabled(this))) return
+        AutoRecordState.received(if (lab) "识别自检" else when (source) {
+            "com.tencent.mm" -> "微信"
+            "com.eg.android.AlipayGphone" -> "支付宝"
+            "cn.gov.pbc.dcep" -> "数字人民币"
+            else -> "云闪付"
+        })
         pendingPackage = source
         pendingWindow = event.className?.toString().orEmpty()
+        retriesRemaining = 3
         if (!scheduled) {
             scheduled = true
             handler.postDelayed(sample, 350L)
         }
     }
 
-    private fun inspectWindow() {
-        val expectedPackage = pendingPackage ?: return
-        val root = rootInActiveWindow ?: return
+    /** 页面节点可能晚于窗口事件就绪；只在当前事件后短时重试，不持续轮询后台页面。 */
+    private fun inspectWindow(): Boolean {
+        val expectedPackage = pendingPackage ?: return true
+        val lab = if (expectedPackage == packageName) RecognitionLabSession.current() else null
+        if (expectedPackage == packageName && lab == null) return true
+        if (lab == null && !AutoRecordPreferences.enabled(this)) return true
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+        if (root == null) {
+            AutoRecordState.feedback("支付页面节点尚未就绪，正在重新采集")
+            return false
+        }
         try {
-            if (root.packageName?.toString() != expectedPackage) return
-            val lab = if (expectedPackage == packageName) RecognitionLabSession.current() else null
-            if (expectedPackage == packageName && lab == null) return
-            if (lab == null && !AutoRecordPreferences.enabled(this)) return
+            if (root.packageName?.toString() != expectedPackage) return false
             val snapshot = PaymentSnapshot(
                 packageName = lab?.packageName ?: expectedPackage,
                 windowClass = pendingWindow,
@@ -97,22 +118,25 @@ class QianjiAutoRecordService : AccessibilityService() {
                 capturedAt = System.currentTimeMillis(),
             )
             when (val result = recognizer.recognize(snapshot)) {
-                is PaymentRecognitionResult.Rejected -> AutoRecordState.result("未匹配：${result.reason}")
+                is PaymentRecognitionResult.Rejected -> {
+                    AutoRecordState.result("未匹配：${result.reason}")
+                    return false
+                }
                 is PaymentRecognitionResult.Matched -> {
                     if (!duplicateGate.tryAcquire(result.payment, SystemClock.elapsedRealtime())) {
                         AutoRecordState.result("已忽略同一支付页面的重复事件", duplicate = true)
-                        return
+                        return true
                     }
                     val addition = try {
                         PendingPayments.enqueue(this, result.payment, synthetic = lab != null)
                     } catch (_: Exception) {
                         duplicateGate.release(result.payment)
                         AutoRecordState.result("本次记录未能落盘，请稍后重试；尚未加入待确认")
-                        return
+                        return false
                     }
                     if (!addition.created) {
                         AutoRecordState.result("此笔记录已在待确认队列中，未重复提醒", duplicate = true)
-                        return
+                        return true
                     }
                     val pending = addition.pending
                     val notificationAvailability = PaymentNotifications.availability(this)
@@ -152,8 +176,10 @@ class QianjiAutoRecordService : AccessibilityService() {
                     )
                 }
             }
+            return true
         } catch (_: Exception) {
-            AutoRecordState.result("页面已变化，本次采集已跳过")
+            AutoRecordState.result("页面已变化，本次采集将重试")
+            return false
         } finally {
             @Suppress("DEPRECATION")
             root.recycle()
@@ -197,6 +223,7 @@ class QianjiAutoRecordService : AccessibilityService() {
         AutoRecordPreferences.preferences(this).unregisterOnSharedPreferenceChangeListener(preferenceListener)
         if (::overlay.isInitialized) overlay.close()
         AutoRecordState.connected(false)
+        PaymentNotifications.updateRunning(this)
         super.onDestroy()
     }
 
