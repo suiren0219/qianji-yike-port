@@ -12,6 +12,10 @@
 
 本应用不提供登录、云同步、在线 AI 或在线更新。包名改变后不会自动读取旧包 `com.xiaojinzi.tally.opensource.debug` 的数据；新旧包可并存，各自保留数据与授权。
 
+## 更新日志与发布状态
+
+源码变更、待合并修复与历史发布见[更新日志](CHANGELOG.md)。当前 `1.4.1` 是主线源码版本，尚无对应 GitHub Release；[PR #2](https://github.com/suiren0219/qianji-yike-port/pull/2) 的运行通知和微信账单详情识别修复仍待合并。已有安装包以 [Releases](https://github.com/suiren0219/qianji-yike-port/releases) 的实际版本与附件为准。
+
 ## 仓库目录
 
 | 路径 | 内容 |
