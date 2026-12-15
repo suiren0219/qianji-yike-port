@@ -20,22 +20,24 @@ class PaymentRecognizer {
             snapshot.nodes.any { it.text.length > 4096 || it.description.length > 4096 }
         ) return rejected(PaymentRejectionReasons.INVALID_SNAPSHOT)
 
-        val cells = snapshot.nodes.map { node ->
-            (node.text.lineSequence() + node.description.lineSequence())
-                .map(::normalizePaymentText).filter { it.isNotEmpty() }.distinct().toList()
+        val sources = snapshot.nodes.map { node ->
+            listOf(node.text, node.description).map { source ->
+                source.lineSequence().map(::normalizePaymentText).filter { it.isNotEmpty() }.toList()
+            }.filter { it.isNotEmpty() }.distinct()
         }
+        val cells = sources.map { it.flatten() }
         val visibleTexts = cells.flatten().toSet()
         if (rule.id == "wechat" &&
             (("首页" in visibleTexts && "点单" in visibleTexts) ||
                 ("支付成功" in visibleTexts && "去下单" in visibleTexts))
         ) return rejected(PaymentRejectionReasons.UNSUPPORTED_TEMPLATE)
 
-        val fields = extractFields(cells, rule.id in setOf("alipay", "wechat"))
-        val boundNodes = fields.flatMap { it.boundNodes }.toSet()
+        val fields = extractFields(sources, rule.id in setOf("alipay", "wechat"))
+        val boundCells = fields.flatMap { it.boundCells }.toSet()
         val statusFields = fields.filter { it.label in statusLabels }
         val statusValues = statusFields.flatMap { it.values }
-        val standalone = cells.flatMapIndexed { index, values ->
-            if (index in boundNodes) emptyList() else values
+        val standalone = cells.flatMapIndexed { nodeIndex, values ->
+            values.filterIndexed { lineIndex, _ -> CellRef(nodeIndex, lineIndex) !in boundCells }
         }
         // u9/e 的合并节点模板还要求“完成”；这里只接受精确人民币格式，不扩展为包含匹配。
         val combinedAmounts = if (rule.id == "alipay" && "完成" in standalone) {
@@ -48,16 +50,29 @@ class PaymentRecognizer {
         } else {
             emptyList()
         }
-        val fallbackTemplate = when (rule.id) {
+        // 微信单笔详情的顶部金额没有金额标签；必须由状态、付款方式及平台单号共同限定。
+        val wechatExpenseDetail = rule.id == "wechat" && "账单详情" in standalone &&
+            statusFields.any { it.label == "当前状态" && it.values == listOf("支付成功") } &&
+            fields.any { it.label in setOf("支付方式", "付款方式") && it.values.isNotEmpty() } &&
+            fields.any { it.label == "交易单号" && it.values.size == 1 && orderPattern.matches(it.values.single()) }
+        val fallbackTemplate = wechatExpenseDetail || when (rule.id) {
             "alipay" -> "支付成功" in standalone || combinedAmounts.isNotEmpty()
             "wechat" -> "支付成功" in standalone || "充值成功" in standalone
             else -> false
         }
-        if (statusEvidence.any { it in blockedStatuses }) {
+        // 被备注等自由文本绑定的内容不能提供成功证据，但明确失败仍必须否决。
+        if (cells.flatten().any { value ->
+                value in blockedStatuses || matchLabel(value)?.let { match ->
+                    match.label in statusLabels && match.inlineValue in blockedStatuses
+                } == true
+            }
+        ) {
             return rejected(PaymentRejectionReasons.CONFLICTING_STATUS)
         }
         val successes = statusEvidence.mapNotNull { rule.successes[it] }.toSet()
-        if (successes.isEmpty()) return rejected(PaymentRejectionReasons.MISSING_SUCCESS)
+        if (successes.isEmpty() || fields.any { it.ambiguousBoundary }) {
+            return rejected(PaymentRejectionReasons.MISSING_SUCCESS)
+        }
         if (statusFields.any { field ->
                 field.values.isEmpty() || field.values.any { value ->
                     val statusKind = rule.successes[value]
@@ -108,14 +123,19 @@ class PaymentRecognizer {
         if (usedCurrencyFallback) {
             if (!fallbackTemplate) return rejected(PaymentRejectionReasons.MISSING_AMOUNT)
             val looseTexts = standalone.filterNot { combinedSuccessPattern.matches(it) } + combinedAmounts
-            val currencyTexts = looseTexts.filter { '¥' in it || '￥' in it }
+            val currencyTexts = looseTexts.filter {
+                '¥' in it || '￥' in it || (wechatExpenseDetail && signedExpensePattern.matches(it))
+            }
             if (currencyTexts.isEmpty()) return rejected(PaymentRejectionReasons.MISSING_AMOUNT)
-            // 无明确金额标签时，订单/优惠/余额等字段会破坏局部关联，不能忽略后猜剩下的数字。
-            if (cells.flatten().any { fallbackInterference.containsMatchIn(it) }) {
+            // 详情模板的订单/时间已绑定字段；其余兜底仍拒绝这些干扰。
+            val interferenceTexts = if (wechatExpenseDetail) looseTexts else cells.flatten()
+            if (interferenceTexts.any { fallbackInterference.containsMatchIn(it) }) {
                 return rejected(PaymentRejectionReasons.AMBIGUOUS_AMOUNT)
             }
             val amounts = currencyTexts.map { value ->
-                if (!currencyAmountPattern.matches(value)) return rejected(PaymentRejectionReasons.INVALID_AMOUNT)
+                if (!currencyAmountPattern.matches(value) &&
+                    !(wechatExpenseDetail && signedExpensePattern.matches(value))
+                ) return rejected(PaymentRejectionReasons.INVALID_AMOUNT)
                 parseMoney(value) ?: return rejected(PaymentRejectionReasons.INVALID_AMOUNT)
             }
             if (amounts.any { (kind == Kind.EXPENSE && it.sign == '+') || (kind != Kind.EXPENSE && it.sign == '-') }) {
@@ -195,7 +215,13 @@ class PaymentRecognizer {
         )
     }
 
-    private data class Field(val label: String, val values: List<String>, val boundNodes: Set<Int>)
+    private data class CellRef(val node: Int, val line: Int)
+    private data class Field(
+        val label: String,
+        val values: List<String>,
+        val boundCells: Set<CellRef>,
+        val ambiguousBoundary: Boolean = false,
+    )
     private data class LabelMatch(val label: String, val inlineValue: String)
     private data class Money(val fen: Long, val sign: Char?)
     private data class LabeledAmount(val priority: Int, val fen: Long)
@@ -203,42 +229,79 @@ class PaymentRecognizer {
     private data class Rule(val id: String, val successes: Map<String, Kind>)
     private enum class Kind { EXPENSE, INCOME, REFUND, UNSPECIFIED }
 
-    private fun extractFields(cells: List<List<String>>, allowSuccessAmountLabels: Boolean): List<Field> = buildList {
-        val valueNodes = HashSet<Int>()
-        cells.forEachIndexed { index, values ->
-            // 备注等字段的值即使看起来像另一个标签，也不能被再次解析成状态或金额。
-            if (index in valueNodes) return@forEachIndexed
-            val opaqueNode = values.any { matchLabel(it)?.label in ignoredLabels }
-            for (cell in values) {
-                val match = matchLabel(cell) ?: continue
-                if (match.label in successAmountLabels) {
-                    if (!allowSuccessAmountLabels) continue
-                    // “已支付”本身也可为状态，不能把后面的任意文本强行绑定为其金额。
-                    if (match.inlineValue.isEmpty() &&
-                        (values.filter { it != cell } + cells.getOrNull(index + 1).orEmpty()).none { parseMoney(it) != null }
-                    ) continue
-                }
-                if (opaqueNode && match.label !in ignoredLabels) continue
-                if (match.inlineValue.isNotEmpty()) {
-                    val otherValues = values.filter { it != cell && matchLabel(it) == null }
-                    add(Field(match.label, (listOf(match.inlineValue) + otherValues).distinct(), setOf(index)))
-                } else {
-                    val sameNodeValues = values.filter { it != cell }.mapNotNull { other ->
-                        val otherMatch = matchLabel(other)
-                        if (otherMatch?.label == match.label) {
-                            otherMatch.inlineValue.takeIf { it.isNotEmpty() }
-                        } else {
-                            other
+    private fun extractFields(
+        sources: List<List<List<String>>>,
+        allowSuccessAmountLabels: Boolean,
+    ): List<Field> = buildList {
+        val cells = sources.map { it.flatten() }
+        val consumed = HashSet<CellRef>()
+        val knownStatuses = rules.values.flatMap { it.successes.keys }.toSet() + blockedStatuses
+        sources.forEachIndexed { nodeIndex, channels ->
+            val opaqueMirrorLabel = channels.flatten().mapNotNull { matchLabel(it)?.label }
+                .firstOrNull { it in opaqueLabels }
+            // 双通道含自由文本时无法确认另一通道的字段边界，整节点保守拒绝。
+            if (channels.size > 1 && opaqueMirrorLabel != null) {
+                val bound = cells[nodeIndex].indices.map { CellRef(nodeIndex, it) }.toSet()
+                consumed += bound
+                add(Field(opaqueMirrorLabel, emptyList(), bound, ambiguousBoundary = true))
+                return@forEachIndexed
+            }
+            var offset = 0
+            for (channel in channels) {
+                channel.forEachIndexed { lineIndex, cell ->
+                    val ref = CellRef(nodeIndex, offset + lineIndex)
+                    if (ref in consumed) return@forEachIndexed
+                    val match = matchLabel(cell) ?: return@forEachIndexed
+                    val opaque = match.label in opaqueLabels
+                    fun isBoundary(value: String): Boolean =
+                        !(match.label in statusLabels && value in knownStatuses) &&
+                            (matchLabel(value) != null || value in knownStatuses)
+                    val bound = linkedSetOf(ref)
+                    val values = mutableListOf<String>()
+                    var ambiguousBoundary = false
+                    if (match.inlineValue.isNotEmpty()) values += match.inlineValue
+                    // 自由文本内即使出现标签样式的文字也不提供交易证据；普通字段在下一标签处结束。
+                    val sameSource = channel.drop(lineIndex + 1).let { remaining ->
+                        if (opaque) remaining else remaining.takeWhile { !isBoundary(it) }
+                    }
+                    sameSource.forEachIndexed { index, value ->
+                        values += value
+                        bound += CellRef(nodeIndex, offset + lineIndex + 1 + index)
+                    }
+                    // 另一通道即使含其他字段，其标签前的金额候选也必须参与冲突检查。
+                    var mirrorOffset = 0
+                    for (mirror in channels) {
+                        if (mirror !== channel) {
+                            val mirrorValues = when {
+                                mirror.none { matchLabel(it) != null } -> mirror
+                                match.label in amountLabels -> mirror.takeWhile { matchLabel(it) == null }
+                                else -> emptyList()
+                            }
+                            mirrorValues.forEachIndexed { index, value ->
+                                values += value
+                                bound += CellRef(nodeIndex, mirrorOffset + index)
+                            }
                         }
+                        mirrorOffset += mirror.size
                     }
-                    if (sameNodeValues.isNotEmpty()) {
-                        add(Field(match.label, sameNodeValues, setOf(index)))
-                    } else {
-                        // 不越过空节点、其他标签或中间文本寻找“看起来像金额”的数字。
-                        add(Field(match.label, cells.getOrNull(index + 1).orEmpty(), setOf(index, index + 1)))
-                        valueNodes += index + 1
+                    if (values.isEmpty() && lineIndex == channel.lastIndex) {
+                        val next = cells.getOrNull(nodeIndex + 1).orEmpty()
+                        val nextValues = next.takeWhile { !isBoundary(it) }
+                        values += nextValues
+                        nextValues.indices.forEach { bound += CellRef(nodeIndex + 1, it) }
+                        // 不吞掉下一节点的标签/状态；自由文本边界不明时也不能提升其成功文字。
+                        ambiguousBoundary = if (opaque) next.any(::isBoundary) else
+                            nextValues.isEmpty() && next.firstOrNull() in knownStatuses && match.label !in statusLabels
                     }
+                    if (match.label in successAmountLabels) {
+                        if (!allowSuccessAmountLabels ||
+                            (match.inlineValue.isEmpty() && values.none { parseMoney(it) != null })
+                        ) return@forEachIndexed
+                    }
+                    consumed += bound
+                    add(Field(match.label, values.distinct(), bound, ambiguousBoundary))
                 }
+                offset += channel.size
             }
         }
     }
@@ -321,7 +384,7 @@ class PaymentRecognizer {
                 "退款已到账" to Kind.REFUND,
             )),
         )
-        val statusLabels = setOf("交易状态", "支付状态", "付款状态", "订单状态", "退款状态", "收款状态", "转账状态")
+        val statusLabels = setOf("当前状态", "交易状态", "支付状态", "付款状态", "订单状态", "退款状态", "收款状态", "转账状态")
         val directionLabels = setOf("收支类型", "收支方向", "交易类型")
         val directionValuesToKind = mapOf(
             "支出" to Kind.EXPENSE, "消费" to Kind.EXPENSE, "付款" to Kind.EXPENSE,
@@ -354,6 +417,7 @@ class PaymentRecognizer {
             "订单号" to 1, "订单编号" to 1,
             "商户单号" to 2, "商户订单号" to 2,
         )
+        val opaqueLabels = setOf("备注", "商品说明", "商品", "商品名称")
         val ignoredLabels = setOf(
             "余额", "账户余额", "可用余额", "优惠", "优惠金额", "优惠券", "优惠券金额",
             "红包", "红包抵扣", "立减", "积分", "手续费", "服务费", "原价", "原金额", "原支付金额",
@@ -377,6 +441,7 @@ class PaymentRecognizer {
             "^[+-]? *[¥￥] *[+-]? *(?:0|[1-9][0-9]{0,8}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2})" +
                 "(?:\\.[0-9]{1,2})? *(?:元)?$",
         )
+        val signedExpensePattern = Regex("^- *(?:0|[1-9][0-9]{0,8}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2})\\.[0-9]{2}$")
         val combinedSuccessPattern = Regex("^支付成功(￥(?:0|[1-9][0-9]{0,8})\\.[0-9]{1,2})$")
         val numericLookingPattern = Regex("^[+-]?[0-9][0-9 ,.:/eE+-]*(?:元)?$")
         val fallbackInterference = Regex("订单|单号|交易号|余额|优惠|红包|积分|立减|折扣|抵扣|原价|手续费|服务费|时间|日期|人民币|CNY|RMB|美元|港币|日元|欧元|英镑|USD|HKD|JPY|EUR|GBP|[$€£]", RegexOption.IGNORE_CASE)

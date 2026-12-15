@@ -108,6 +108,113 @@ object SyntheticPaymentRegression {
             snapshot(ALIPAY, "支付成功", "实付金额\n12.30", "收款方\n合成咖啡店"),
             Expected.Payment(1230),
         ),
+        accepted(
+            "同节点金额和商户按标签分段",
+            snapshot(ALIPAY, "支付成功", "实付金额\n12.30\n收款方\n合成咖啡店"), Expected.Payment(1230),
+        ),
+        accepted(
+            "优惠字段不屏蔽同节点的实付金额",
+            snapshot(ALIPAY, "支付成功", "实付金额：12.30\n优惠金额：2.00", "商户：合成咖啡店"), Expected.Payment(1230),
+        ),
+        accepted(
+            "当前状态作为明确交易状态",
+            snapshot(WECHAT, "当前状态", "支付成功", "付款金额：12.30", "商户：合成咖啡店"), Expected.Payment(1230),
+        ),
+        accepted(
+            "微信详情唯一币符金额由状态付款方式单号限定",
+            snapshot(WECHAT, "账单详情", "合成咖啡店", "￥12.30", "当前状态", "支付成功",
+                "支付方式", "零钱", "交易时间", "2026-11-29 12:34:56", "交易单号", "WX202611290001"),
+            Expected.Payment(1230, merchant = "", order = "WX202611290001", currencyFallback = true),
+        ),
+        accepted(
+            "微信详情严格负号金额模板",
+            snapshot(WECHAT, "账单详情", "-12.30", "当前状态：支付成功", "支付方式：零钱", "交易单号：WX202611290001"),
+            Expected.Payment(1230, merchant = "", order = "WX202611290001", currencyFallback = true),
+        ),
+        rejected(
+            "备注后独立失败状态仍否决",
+            payPage("12.30", ALIPAY, "支付成功", "备注", "交易状态：支付失败"), PaymentRejectionReasons.CONFLICTING_STATUS,
+        ),
+        rejected(
+            "当前状态失败不能被成功标题掩盖",
+            payPage("12.30", WECHAT, "支付成功", "当前状态：支付失败"), PaymentRejectionReasons.CONFLICTING_STATUS,
+        ),
+        rejected(
+            "合并节点的双通道冲突仍拒绝",
+            PaymentSnapshot(ALIPAY, nodes = listOf(PaymentNode("支付成功"),
+                PaymentNode("实付金额\n12.30\n收款方\n合成咖啡店", description = "实付金额\n99.00\n收款方\n合成咖啡店")),
+                capturedAt = CAPTURED_AT), PaymentRejectionReasons.AMBIGUOUS_AMOUNT,
+        ),
+        rejected(
+            "备注另一通道的标签不能伪造成功",
+            PaymentSnapshot(ALIPAY, nodes = listOf(
+                PaymentNode("备注：测试", description = "交易状态：支付成功"),
+                PaymentNode("实付金额：12.30"), PaymentNode("商户：合成咖啡店"),
+            ), capturedAt = CAPTURED_AT), PaymentRejectionReasons.MISSING_SUCCESS,
+        ),
+        rejected(
+            "description备注同样隔离text里的成功",
+            PaymentSnapshot(ALIPAY, nodes = listOf(
+                PaymentNode("交易状态：支付成功", description = "备注：测试"),
+                PaymentNode("实付金额：12.30"), PaymentNode("商户：合成咖啡店"),
+            ), capturedAt = CAPTURED_AT), PaymentRejectionReasons.MISSING_SUCCESS,
+        ),
+        rejected(
+            "含商户标签的镜像仍检查冲突金额",
+            PaymentSnapshot(ALIPAY, nodes = listOf(
+                PaymentNode("支付成功"),
+                PaymentNode("实付金额：12.30", description = "99.00\n收款方：合成咖啡店"),
+            ), capturedAt = CAPTURED_AT), PaymentRejectionReasons.AMBIGUOUS_AMOUNT,
+        ),
+        rejected(
+            "交换镜像通道仍检查冲突金额",
+            PaymentSnapshot(ALIPAY, nodes = listOf(
+                PaymentNode("支付成功"),
+                PaymentNode("99.00\n收款方：合成咖啡店", description = "实付金额：12.30"),
+            ), capturedAt = CAPTURED_AT), PaymentRejectionReasons.AMBIGUOUS_AMOUNT,
+        ),
+        accepted(
+            "含商户标签的等值金额镜像可以合并",
+            PaymentSnapshot(ALIPAY, nodes = listOf(
+                PaymentNode("支付成功"),
+                PaymentNode("实付金额：12.30", description = "12.30\n收款方：合成咖啡店"),
+            ), capturedAt = CAPTURED_AT), Expected.Payment(1230),
+        ),
+        rejected(
+            "缺值备注后的成功状态边界不明确时拒绝",
+            snapshot(ALIPAY, "支付成功", "实付金额：12.30", "商户：合成咖啡店", "备注", "交易状态：支付成功"),
+            PaymentRejectionReasons.MISSING_SUCCESS,
+        ),
+        rejected(
+            "微信详情缺支付方式不启用金额兜底",
+            snapshot(WECHAT, "账单详情", "-12.30", "当前状态：支付成功", "交易单号：WX202611290001"),
+            PaymentRejectionReasons.MISSING_AMOUNT,
+        ),
+        rejected(
+            "微信详情缺单号不启用金额兜底",
+            snapshot(WECHAT, "账单详情", "-12.30", "当前状态：支付成功", "支付方式：零钱"),
+            PaymentRejectionReasons.MISSING_AMOUNT,
+        ),
+        rejected(
+            "微信详情缺标题不启用金额兜底",
+            snapshot(WECHAT, "-12.30", "当前状态：支付成功", "支付方式：零钱", "交易单号：WX202611290001"),
+            PaymentRejectionReasons.MISSING_AMOUNT,
+        ),
+        rejected(
+            "微信详情多金额不能任选一个",
+            snapshot(WECHAT, "账单详情", "-12.30", "-99.00", "当前状态：支付成功", "支付方式：零钱", "交易单号：WX202611290001"),
+            PaymentRejectionReasons.AMBIGUOUS_AMOUNT,
+        ),
+        rejected(
+            "微信详情未知状态不启用金额兜底",
+            snapshot(WECHAT, "账单详情", "-12.30", "当前状态：已完成", "支付方式：零钱", "交易单号：WX202611290001"),
+            PaymentRejectionReasons.MISSING_SUCCESS,
+        ),
+        rejected(
+            "微信详情收入正号不能当支出",
+            snapshot(WECHAT, "账单详情", "+￥12.30", "当前状态：支付成功", "支付方式：零钱", "交易单号：WX202611290001"),
+            PaymentRejectionReasons.AMBIGUOUS_DIRECTION,
+        ),
         accepted("Long分值上界", payPage("92233720368547758.07"), Expected.Payment(Long.MAX_VALUE)),
         accepted(
             "平台单号和商户单号分层提取",

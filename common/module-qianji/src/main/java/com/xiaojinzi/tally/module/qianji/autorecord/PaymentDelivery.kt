@@ -32,6 +32,7 @@ import androidx.core.app.NotificationManagerCompat
 import com.haooz.nexioui.theme.NexioDarkColorScheme
 import com.haooz.nexioui.theme.NexioLightColorScheme
 import com.xiaojinzi.tally.module.base.support.AppServices
+import com.xiaojinzi.tally.module.qianji.QianjiAutoRecordActivity
 import com.xiaojinzi.tally.module.qianji.QianjiConfirmActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +44,8 @@ import java.math.BigDecimal
 
 object PaymentNotifications {
     private const val CHANNEL = "payment_confirmation_v2"
+    private const val RUNNING_CHANNEL = "auto_record_status_v1"
+    private const val RUNNING_TAG = "auto_record_running"
     const val EXTRA_PENDING_ID = "pending_payment_id"
 
     enum class Availability { READY, PERMISSION_REQUIRED, APP_DISABLED, CHANNEL_DISABLED, CHANNEL_SILENT, UNAVAILABLE }
@@ -74,6 +77,55 @@ object PaymentNotifications {
             else -> Availability.READY
         }
     }.getOrDefault(Availability.UNAVAILABLE)
+
+    fun runningAvailability(context: Context): Availability = runCatching {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel(RUNNING_CHANNEL, "自动记账运行状态", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "无障碍服务连接并开启支付识别时显示"
+            setShowBadge(false)
+        })
+        when {
+            Build.VERSION.SDK_INT >= 33 &&
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED ->
+                Availability.PERMISSION_REQUIRED
+            !NotificationManagerCompat.from(context).areNotificationsEnabled() -> Availability.APP_DISABLED
+            manager.getNotificationChannel(RUNNING_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE ->
+                Availability.CHANNEL_DISABLED
+            Build.VERSION.SDK_INT >= 28 && manager.getNotificationChannel(RUNNING_CHANNEL)?.group?.let {
+                manager.getNotificationChannelGroup(it)?.isBlocked
+            } == true -> Availability.CHANNEL_DISABLED
+            else -> Availability.READY
+        }
+    }.getOrDefault(Availability.UNAVAILABLE)
+
+    /** 运行提醒只反映已连接的无障碍服务，不替代系统授权或确认通知。 */
+    fun updateRunning(context: Context) {
+        runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (!AutoRecordPreferences.enabled(context) || !AutoRecordState.status.value.connected) {
+                manager.cancel(RUNNING_TAG, 0)
+                return@runCatching
+            }
+            if (runningAvailability(context) != Availability.READY) return@runCatching
+            val open = PendingIntent.getActivity(
+                context, 0, Intent(context, QianjiAutoRecordActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            manager.notify(RUNNING_TAG, 0, NotificationCompat.Builder(context, RUNNING_CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_edit)
+                .setContentTitle("${appName(context)} · 自动记账运行中")
+                .setContentText("无障碍已连接 · 等待支付结果或单笔账单详情")
+                .setContentIntent(open)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .build())
+        }
+    }
 
     fun publish(context: Context, pending: PendingPayment): Boolean = runCatching {
         if (availability(context) !in setOf(Availability.READY, Availability.CHANNEL_SILENT)) return@runCatching false
